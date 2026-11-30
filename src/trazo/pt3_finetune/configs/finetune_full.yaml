@@ -7,7 +7,12 @@
 # with this config and then merge back toward the base checkpoint:
 #
 #   trazo-pt3-finetune merge --base ftw_3class.ckpt \
-#       --finetuned logs/version_0/checkpoints/best.ckpt --output merged.ckpt
+#       --finetuned logs/version_0/checkpoints/best.ckpt --output merged.ckpt \
+#       --pretrained imagenet
+#
+# --pretrained names the weights both checkpoints started from, so MagMax can
+# compare the base and the fine-tuned change weight by weight. Without it, one
+# fine-tuned checkpoint at --scaling-coef 1.0 is returned unchanged.
 #
 # Run:
 #   trazo-pt3-finetune run --strategy full --config this_file.yaml

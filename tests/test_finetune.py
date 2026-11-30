@@ -255,3 +255,199 @@ def test_lora_preserves_output_shape_on_efficientnet():
 
     assert after.shape == before.shape
     assert torch.allclose(before, after, atol=1e-4)
+
+
+def _effnet_unet():
+    smp = pytest.importorskip("segmentation_models_pytorch", reason="needs the pt3 extra")
+    pytest.importorskip("efficientnet_pytorch", reason="needs the efficientnet encoder")
+    return smp.Unet(encoder_name="efficientnet-b3", encoder_weights=None,
+                    in_channels=8, classes=3)
+
+
+def test_lora_adapts_the_efficientnet_encoder():
+    """efficientnet-pytorch convs are Conv2dStaticSamePadding with no `.conv`.
+
+    The earlier lookup skipped every one of them, so a "LoRA" run on the
+    default backbone only adapted the decoder and head (11 convs).
+    """
+    from trazo.pt3_finetune.lora import ConvLoRA, inject_lora
+
+    model = _effnet_unet()
+    inject_lora(model, r=4)
+    in_encoder = sum(isinstance(m, ConvLoRA) for m in model.encoder.modules())
+    assert in_encoder > 100
+
+
+def test_fold_lora_reproduces_the_adapted_model():
+    """A folded checkpoint must load into a plain model and give the same output."""
+    from trazo.pt3_finetune.lora import fold_lora_state_dict, inject_lora
+
+    torch.manual_seed(0)
+    model = _effnet_unet()
+    plain_keys = set(model.state_dict())
+    inject_lora(model, r=4, lora_alpha=2.0)
+    for name, p in model.named_parameters():
+        if name.endswith("lora_B"):
+            torch.nn.init.normal_(p, std=0.05)  # non-zero, so the fold matters
+    model.eval()
+    x = torch.randn(1, 8, 128, 128)
+    with torch.no_grad():
+        adapted = model(x)
+
+    folded = fold_lora_state_dict(model.state_dict(), scaling=2.0 / 4)
+    assert set(folded) == plain_keys
+
+    plain = _effnet_unet()
+    plain.load_state_dict(folded, strict=True)
+    plain.eval()
+    with torch.no_grad():
+        assert torch.allclose(plain(x), adapted, atol=1e-4)
+
+
+def test_merge_folds_lora_checkpoints(tmp_path):
+    """Merging used to drop LoRA deltas silently: their keys match nothing."""
+    from trazo.pt3_finetune.lora import inject_lora
+    from trazo.pt3_finetune.merge import load_state_dict
+
+    model = _effnet_unet()
+    inject_lora(model, r=4, lora_alpha=1.0)
+    path = tmp_path / "lora.ckpt"
+    torch.save({"state_dict": model.state_dict(),
+                "hyper_parameters": {"lora_rank": 4, "lora_alpha": 1.0}}, path)
+    state = load_state_dict(path)
+    assert not any("lora_" in k or ".conv.weight" in k for k in state)
+
+    torch.save({"state_dict": model.state_dict()}, path)
+    with pytest.raises(ValueError, match="lora_alpha"):
+        load_state_dict(path)
+
+
+# ------------------------------------------------- merging against theta_0
+
+
+def test_single_checkpoint_magmax_without_reference_is_the_finetuned_model(
+        base_and_finetuned, capsys):
+    from trazo.pt3_finetune.merge import merge_checkpoints
+
+    base, ft1, _ = base_and_finetuned
+    state = merge_checkpoints(base, [ft1], method="magmax")
+    assert torch.allclose(state["w"], torch.full((4, 4), 2.0))
+    assert "reproduces that checkpoint exactly" in capsys.readouterr().out
+
+
+def test_magmax_against_pretrained_reference_merges_one_checkpoint(tmp_path):
+    """The paper's setup: base and fine-tuned both measured from theta_0."""
+    from trazo.pt3_finetune.merge import merge_checkpoints
+
+    theta0 = {"enc": torch.tensor([0.0, 0.0, 0.0, 0.0])}
+    base = {"enc": torch.tensor([1.0, 1.0, -1.0, 0.2]),
+            "dec": torch.tensor([5.0, 5.0]),
+            "num_batches_tracked": torch.tensor(7)}
+    # Element 0 moves farther from theta_0, 1 moves back toward it, 2 moves
+    # farther on the negative side, 3 crosses theta_0 and ends farther away.
+    tuned = {"enc": torch.tensor([1.5, 0.5, -1.4, -0.3]),
+             "dec": torch.tensor([4.0, 6.0]),
+             "num_batches_tracked": torch.tensor(9)}
+    paths = {}
+    for name, state in (("theta0", theta0), ("base", base), ("tuned", tuned)):
+        paths[name] = tmp_path / f"{name}.ckpt"
+        torch.save({"state_dict": state}, paths[name])
+
+    state = merge_checkpoints(paths["base"], [paths["tuned"]], pretrained=paths["theta0"])
+
+    assert torch.allclose(state["enc"], torch.tensor([1.5, 1.0, -1.4, -0.3]))
+    # No theta_0 for the decoder: merged relative to base, the fine-tune wins.
+    assert torch.allclose(state["dec"], torch.tensor([4.0, 6.0]))
+    assert torch.equal(state["num_batches_tracked"], torch.tensor(7))
+
+    half = merge_checkpoints(paths["base"], [paths["tuned"]], pretrained=paths["theta0"],
+                             scaling_coef=0.5)
+    assert torch.allclose(half["enc"], torch.tensor([0.75, 0.5, -0.7, -0.15]))
+    assert torch.allclose(half["dec"], torch.tensor([4.5, 5.5]))
+
+
+def test_pretrained_reference_accepts_a_bare_encoder_file(tmp_path):
+    from trazo.pt3_finetune.merge import pretrained_reference
+
+    base = tmp_path / "base.ckpt"
+    torch.save({"state_dict": {"model.encoder.conv.weight": torch.zeros(2, 8),
+                               "model.encoder.stem.weight": torch.zeros(2, 8),
+                               "model.decoder.w": torch.zeros(3)}}, base)
+    encoder = tmp_path / "encoder.pth"
+    # The stem has 3 input channels in the encoder file and 8 in the model.
+    torch.save({"conv.weight": torch.ones(2, 8), "stem.weight": torch.ones(2, 3)}, encoder)
+
+    reference = pretrained_reference(encoder, base)
+    assert set(reference) == {"model.encoder.conv.weight"}
+
+    unrelated = tmp_path / "unrelated.pth"
+    torch.save({"something.else": torch.ones(1)}, unrelated)
+    with pytest.raises(ValueError, match="share no tensors"):
+        pretrained_reference(unrelated, base)
+
+
+def test_merge_rejects_a_different_architecture(tmp_path, base_and_finetuned):
+    """Mismatched tensors used to be skipped, leaving a half-merged model."""
+    from trazo.pt3_finetune.merge import merge_checkpoints
+
+    base, _, _ = base_and_finetuned
+    other = tmp_path / "other.ckpt"
+    torch.save({"state_dict": {"w": torch.zeros(8, 8), "b": torch.zeros(4)}}, other)
+    with pytest.raises(ValueError, match="same architecture"):
+        merge_checkpoints(base, [other])
+
+
+def test_sum_cannot_drive_batchnorm_variance_negative(tmp_path):
+    from trazo.pt3_finetune.merge import merge_checkpoints
+
+    paths = []
+    for name, value in (("base", 1.0), ("a", 0.4), ("b", 0.4)):
+        p = tmp_path / f"{name}.ckpt"
+        torch.save({"state_dict": {"bn.running_var": torch.full((3,), value)}}, p)
+        paths.append(p)
+    state = merge_checkpoints(paths[0], paths[1:], method="sum")
+    assert (state["bn.running_var"] > 0).all()
+
+
+def test_merged_checkpoint_loads_like_a_trained_one(tmp_path):
+    """The merged file must load with load_from_checkpoint, as inference does.
+
+    Without the hyperparameters Lightning builds the default architecture and
+    the load fails, and the fine-tuning arguments must not come along or the
+    plain task rejects them.
+    """
+    pytest.importorskip("lightning", reason="needs the pt3 extra")
+    pytest.importorskip("torchgeo", reason="needs the pt3 extra")
+    pytest.importorskip("hickle", reason="needs the pt4 extra")
+    from trazo.pt3_finetune.merge import write_merged_checkpoint
+    from trazo.pt4_train.trainers import CustomSemanticSegmentationTask
+
+    hparams = dict(model="unet", backbone="resnet18", in_channels=8, num_classes=3,
+                   loss="ce", ignore_index=3)
+    paths = []
+    for seed in (0, 1):
+        torch.manual_seed(seed)
+        task = CustomSemanticSegmentationTask(**hparams)
+        path = tmp_path / f"{seed}.ckpt"
+        torch.save({
+            "state_dict": task.state_dict(),
+            "hyper_parameters": {**dict(task.hparams), "strategy": "full",
+                                 "pretrained_ckpt": "/gone/base.ckpt"},
+            "pytorch-lightning_version": "2.0.0",
+            "optimizer_states": [{"state": {0: torch.zeros(1000)}}],
+        }, path)
+        paths.append(path)
+
+    out = write_merged_checkpoint(paths[0], [paths[1]], tmp_path / "merged.ckpt",
+                                  scaling_coef=0.5)
+    saved = torch.load(out, weights_only=False)
+    assert "optimizer_states" not in saved
+    assert saved["hyper_parameters"]["backbone"] == "resnet18"
+    assert "pretrained_ckpt" not in saved["hyper_parameters"]
+    assert saved["trazo_merge"]["scaling_coef"] == 0.5
+
+    loaded = CustomSemanticSegmentationTask.load_from_checkpoint(out, map_location="cpu")
+    expected = torch.load(paths[0], weights_only=False)["state_dict"]
+    other = torch.load(paths[1], weights_only=False)["state_dict"]
+    key = "model.segmentation_head.0.weight"
+    assert torch.allclose(loaded.state_dict()[key], (expected[key] + other[key]) / 2, atol=1e-6)

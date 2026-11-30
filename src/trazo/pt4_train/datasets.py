@@ -452,8 +452,16 @@ class FTW_finaltraining(FTW):
         if isinstance(countries, str):
             countries = [countries]
         countries = [country.lower() for country in countries]
+        # A region is any folder under root that has a chips parquet. The FTW
+        # country list is not consulted here: Trazo regions (cerradotraining,
+        # sima2024_edited, a new fine-tuning area) are not in it.
         for country in countries:
-            assert country in ALL_COUNTRIES, f"Invalid country {country}"
+            chips_fn = os.path.join(self.root, country, f"chips_{country}.parquet")
+            if not os.path.isfile(chips_fn):
+                raise ValueError(
+                    f"Region '{country}' not found: expected {chips_fn}. Region "
+                    "names are the lowercase folder names under the data root."
+                )
 
         self.countries = countries
         assert split in self.valid_splits

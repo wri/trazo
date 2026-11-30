@@ -325,9 +325,14 @@ trazo-pt3-finetune configs
 | `--strategy` | What it updates | Pixel IoU | Object recall | When to use it |
 |---|---|---|---|---|
 | `full` | every weight | **84.4%** | 34.16% | Best on the target region. Forgets the most. |
+| `decoder` | decoder and head, encoder frozen | — | — | Not in the note; see the re-run below. |
 | `lastlayer` | segmentation head only | 62.7% | 25.68% | Cheapest. Underfits. |
 | `lora` | rank-`r` adapters, base frozen | 64.0% | 28.33% | Small trainable footprint, low memory. |
 | `upgd` | every weight, utility-gated optimizer | 65.6% | 27.57% | Full-model updates with some forgetting protection. |
+
+**A re-run on Mato Grosso** (80 random chips per fold, 3 folds, scored on held-out chips that overlap no training chip; field-interior IoU, FTW base 0.44): `full` at lr 1e-4 reached 0.66, `decoder` 0.64, `lora` with the current config 0.68, `lastlayer` 0.45 and `upgd` 0.47. The earlier LoRA defaults (lr 1e-4, alpha 1) reached only 0.50.
+
+The same run found no forgetting on the soy, Cerrado and Chiquitania test sets after harmonizing the inputs: full fine-tuning raised all three. Before harmonizing, it collapsed on soy (0.47 to 0.03). The Mato Grosso chips came from a GEE export of `COPERNICUS/S2_SR`, which keeps a +1000 DN offset on 2024 scenes; the soy and Cerrado chips have none. Check that every training and test set uses the same radiometry before reading a cross-region drop as forgetting. Nobody has re-checked the note's India result for this.
 
 Common overrides:
 
@@ -352,7 +357,21 @@ trazo-pt3-finetune merge \
   --finetuned /models/ft_full/lightning_logs/version_0/checkpoints/best.ckpt \
   --output    /models/merged.ckpt \
   --method    magmax \
-  --scaling-coef 1.0
+  --pretrained imagenet
+```
+
+`--pretrained` names the weights that both checkpoints started from. MagMax measures each checkpoint's change from that starting point, so the base checkpoint and the fine-tuned checkpoint compete weight by weight. `imagenet` rebuilds the ImageNet encoder for the backbone recorded in the base checkpoint. You can also pass a path to a checkpoint or an encoder weights file. The decoder and the segmentation head have no pretrained starting point, so the merge measures their change from the base checkpoint.
+
+Without `--pretrained`, the merge measures change from the base checkpoint. With a single `--finetuned` checkpoint MagMax then has nothing to choose between: at `--scaling-coef 1.0` the output is that checkpoint, unchanged, and the command prints a warning. Pull back toward the base with a coefficient below 1, or pass two or more fine-tuned checkpoints.
+
+The merged file is smaller than a training checkpoint. An EfficientNet-B7 training checkpoint is about 1,056 MB because it also stores the optimizer state. The merged file stores the weights and the model hyperparameters only, about 270 MB, and loads with `ftw inference run` and with Lightning's `load_from_checkpoint`.
+
+Score a merged checkpoint on the target region before you use it. In one test, an EfficientNet-B7 FTW model fine-tuned on 88 Cerrado chips scored 0.709 field-interior IoU on 11 held-out chips. Its MagMax merge scored 0.433, because the merge keeps about half of the fine-tuning update.
+
+LoRA checkpoints are folded into plain weights automatically. To use one for inference without merging, fold it first:
+
+```bash
+trazo-pt3-finetune export --checkpoint /models/ft_lora/best.ckpt --output /models/ft_lora_plain.ckpt
 ```
 
 In the note's cross-region evaluation MagMax scored the best pixel IoU on Kenya (65.9%) and India (43.4%), recovered Brazil to 77.2%, and still held 79.2% on the target region — against 84.4% for unmerged full fine-tuning. `--method sum` does plain task-vector addition instead, which is the tool to reach for when combining several regional models.
@@ -363,11 +382,11 @@ In the note's cross-region evaluation MagMax scored the best pixel IoU on Kenya 
 
 ### > 3.2 Active-learning sampling
 
-`trazo-active-sample` scores every chip in a directory using a model checkpoint and selects the most informative ones for re-labeling using four complementary strategies.
+`trazo-active-sample` scores every chip in a directory using a model checkpoint and selects chips for re-labeling with four strategies, plus a random control.
 
 Install with `pip install -e ".[active]"`.
 
-**Four sampling strategies:**
+**Sampling strategies:**
 
 | Strategy | Description |
 |----------|-------------|
@@ -375,6 +394,11 @@ Install with `pip install -e ".[active]"`.
 | `lc_discrepancy_interiors` | Same discrepancy, but counting only field-interior predictions |
 | `low_confidence` | Chips where the model's mean softmax max-probability is lowest |
 | `low_confidence_ag20pct` | Same as above, restricted to chips that are ≥20 % agricultural land |
+| `random` | Uniform random sample. The control: without it there is no way to show the other four beat random labelling |
+
+In the Mato Grosso re-run above, 80 chips from `lc_discrepancy_all` scored level with 80 random chips (0.65 vs 0.64), and both `low_confidence` and `lc_discrepancy_interiors` scored lower (0.56, 0.55). The random set shared the test set's imagery source, which favors it, so treat this as unproven rather than negative.
+
+For later rounds, pass `--exclude` (repeatable) with a directory of chips or a text file of chip names already labelled, so they are not selected again.
 
 **Run:**
 
@@ -400,6 +424,8 @@ trazo-active-sample \
   low_confidence/
   low_confidence_ag20pct.json
   low_confidence_ag20pct/
+  random.json
+  random/
   inference/preds/                  # (optional) prediction TIFFs
   inference/conf/                   # (optional) confidence TIFFs
 ```
