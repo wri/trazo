@@ -60,3 +60,29 @@ def test_export_hkl_and_zarr_round_out_the_chain(tmp_path):
         "--root", str(root), "--mask-type", "semantic_3class", "--overwrite", "--quiet",
     ])
     assert list(region.glob("*.zarr")), "export-zarr wrote nothing"
+
+
+def test_finetune_dataset_accepts_a_new_region(tmp_path):
+    """Fine-tuning targets regions the FTW country list has never heard of."""
+    pytest.importorskip("rasterio", reason="needs the pt2 extra")
+    pytest.importorskip("hickle", reason="needs the pt2 extra")
+    pytest.importorskip("torchgeo", reason="needs the pt4 extra")
+    from trazo.pt2_dataprep import export_hkl
+    from trazo.pt4_train.datasets import FTW_finaltraining
+    from trazo.smoke import run
+
+    root = tmp_path / "root"
+    run(root / "region")
+    export_hkl.main([
+        "--root", str(root), "--mask-type", "semantic_3class", "--overwrite", "--quiet",
+    ])
+
+    sizes = [
+        len(FTW_finaltraining(root=str(root), countries=["region"], split=split,
+                              load_boundaries=True, verbose=False))
+        for split in ("train", "val", "test")
+    ]
+    assert sum(sizes) > 0, "no samples loaded from a region outside ALL_COUNTRIES"
+
+    with pytest.raises(ValueError, match="nowhere"):
+        FTW_finaltraining(root=str(root), countries=["nowhere"], split="train")

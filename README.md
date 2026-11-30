@@ -357,10 +357,18 @@ trazo-pt3-finetune merge \
   --finetuned /models/ft_full/lightning_logs/version_0/checkpoints/best.ckpt \
   --output    /models/merged.ckpt \
   --method    magmax \
-  --scaling-coef 0.75
+  --pretrained imagenet
 ```
 
-With a single `--finetuned` checkpoint, MagMax has nothing to choose between: at `--scaling-coef 1.0` the output is that checkpoint, unchanged. Pull back toward the base with a coefficient below 1, or pass two or more fine-tuned checkpoints. LoRA checkpoints are folded into plain weights automatically. To use one for inference without merging, fold it first:
+`--pretrained` names the weights that both checkpoints started from. MagMax measures each checkpoint's change from that starting point, so the base checkpoint and the fine-tuned checkpoint compete weight by weight. `imagenet` rebuilds the ImageNet encoder for the backbone recorded in the base checkpoint. You can also pass a path to a checkpoint or an encoder weights file. The decoder and the segmentation head have no pretrained starting point, so the merge measures their change from the base checkpoint.
+
+Without `--pretrained`, the merge measures change from the base checkpoint. With a single `--finetuned` checkpoint MagMax then has nothing to choose between: at `--scaling-coef 1.0` the output is that checkpoint, unchanged, and the command prints a warning. Pull back toward the base with a coefficient below 1, or pass two or more fine-tuned checkpoints.
+
+The merged file is smaller than a training checkpoint. An EfficientNet-B7 training checkpoint is about 1,056 MB because it also stores the optimizer state. The merged file stores the weights and the model hyperparameters only, about 270 MB, and loads with `ftw inference run` and with Lightning's `load_from_checkpoint`.
+
+Score a merged checkpoint on the target region before you use it. In one test, an EfficientNet-B7 FTW model fine-tuned on 88 Cerrado chips scored 0.709 field-interior IoU on 11 held-out chips. Its MagMax merge scored 0.433, because the merge keeps about half of the fine-tuning update.
+
+LoRA checkpoints are folded into plain weights automatically. To use one for inference without merging, fold it first:
 
 ```bash
 trazo-pt3-finetune export --checkpoint /models/ft_lora/best.ckpt --output /models/ft_lora_plain.ckpt
