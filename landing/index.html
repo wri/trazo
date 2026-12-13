@@ -817,9 +817,9 @@
     #index-content .partners{ margin-top:26px; width:100%; overflow:hidden;
       -webkit-mask:linear-gradient(90deg,transparent,#000 5%,#000 95%,transparent);
               mask:linear-gradient(90deg,transparent,#000 5%,#000 95%,transparent); }
-    #index-content .partners-track{ display:flex; align-items:center; gap:10px; width:max-content; animation:pmarq 50s linear infinite; }
+    #index-content .partners-track{ display:flex; align-items:center; gap:48px; width:max-content; animation:pmarq 50s linear infinite; }
     #index-content .partners:hover .partners-track{ animation-play-state:paused; }
-    #index-content .partners a{ flex:none; display:inline-flex; align-items:center; justify-content:center; width:146px; height:48px; }
+    #index-content .partners a{ flex:none; display:inline-flex; align-items:center; }
     #index-content .partners .plogo{ display:inline-block; background-color:#F0AB00;
       -webkit-mask:var(--logo) center/contain no-repeat; mask:var(--logo) center/contain no-repeat;
       opacity:.4; transition:opacity .2s ease; }
@@ -827,7 +827,7 @@
     #index-content .partners a:hover .plogo{ opacity:.9; }
     @keyframes pmarq{ from{ transform:translateX(0); } to{ transform:translateX(-50%); } }
     @media (prefers-reduced-motion:reduce){ #index-content .partners-track{ animation:none; } }
-    @media (max-width:640px){ #index-content .partners a{ width:112px; } #index-content .partners .plogo img{ max-height:26px; max-width:92px; } }
+    @media (max-width:640px){ #index-content .partners-track{ gap:30px; } #index-content .partners .plogo img{ max-height:26px; max-width:92px; } }
     #index-content .btn{ font-family:var(--font-header); font-size:11.5px; font-weight:700; letter-spacing:.1em; text-transform:uppercase; padding:11px 18px; border:1px solid var(--gold); color:var(--text); background:transparent; text-decoration:none; transition:background .15s,color .15s; display:inline-flex; align-items:center; gap:8px; cursor:pointer; }
     #index-content .btn:hover{ background:var(--gold); color:var(--bg-page); }
     #index-content .btn.primary{ background:var(--gold); color:var(--bg-page); }
